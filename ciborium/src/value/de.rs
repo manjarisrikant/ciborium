@@ -53,14 +53,27 @@ macro_rules! mkvisit {
 
 #[cold]
 fn allocation_failed<E: de::Error>() -> E {
-    let mut probe = String::new();
-    let msg = if probe.try_reserve_exact("allocation failed".len()).is_ok() {
-        drop(probe);
-        "allocation failed"
-    } else {
-        ""
-    };
-    de::Error::custom(msg)
+    de::Error::custom("allocation failed")
+}
+
+#[inline]
+fn try_box_value(val: Value) -> Option<Box<Value>> {
+    const {
+        assert!(core::mem::size_of::<Value>() > 0);
+    }
+    let layout = core::alloc::Layout::new::<Value>();
+    // SAFETY: `Value` is statically asserted to be non-zero-sized, so `layout.size() > 0`.
+    let ptr = unsafe { alloc::alloc::alloc(layout).cast::<Value>() };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` was just allocated by the global allocator with `Layout::new::<Value>()`,
+    // is non-null and properly aligned, and is initialized immediately via `ptr.write(val)`
+    // before transferring ownership to `Box::from_raw`.
+    unsafe {
+        ptr.write(val);
+        Some(Box::from_raw(ptr))
+    }
 }
 
 struct Visitor;
@@ -180,6 +193,34 @@ impl<'de> serde::de::Visitor<'de> for Visitor {
     fn visit_enum<A: de::EnumAccess<'de>>(self, acc: A) -> Result<Self::Value, A::Error> {
         use serde::de::VariantAccess;
 
+        struct TaggedVariant;
+
+        impl<'de> de::Deserialize<'de> for TaggedVariant {
+            #[inline]
+            fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct VariantVisitor;
+
+                impl de::Visitor<'_> for VariantVisitor {
+                    type Value = TaggedVariant;
+
+                    fn expecting(
+                        &self,
+                        formatter: &mut core::fmt::Formatter<'_>,
+                    ) -> core::fmt::Result {
+                        write!(formatter, "variant \"@@TAGGED@@\"")
+                    }
+
+                    #[inline]
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        assert_eq!("@@TAGGED@@", v);
+                        Ok(TaggedVariant)
+                    }
+                }
+
+                deserializer.deserialize_identifier(VariantVisitor)
+            }
+        }
+
         struct Inner;
 
         impl<'de> serde::de::Visitor<'de> for Inner {
@@ -197,12 +238,12 @@ impl<'de> serde::de::Visitor<'de> for Visitor {
                 let val = acc
                     .next_element()?
                     .ok_or_else(|| de::Error::custom("expected val"))?;
-                Ok(Value::Tag(tag, Box::new(val)))
+                let boxed = try_box_value(val).ok_or_else(allocation_failed)?;
+                Ok(Value::Tag(tag, boxed))
             }
         }
 
-        let (name, data): (String, _) = acc.variant()?;
-        assert_eq!("@@TAGGED@@", name);
+        let (TaggedVariant, data) = acc.variant()?;
         data.tuple_variant(2, Inner)
     }
 }

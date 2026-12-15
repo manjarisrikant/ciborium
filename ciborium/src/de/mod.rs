@@ -4,6 +4,7 @@
 
 mod error;
 
+pub(crate) use error::format_fallible;
 pub use error::Error;
 
 use alloc::{string::String, vec::Vec};
@@ -66,19 +67,29 @@ impl<R> Deserializer<'_, R> {
 }
 
 #[cold]
-fn allocation_failed<T>() -> Error<T> {
+fn semantic_fallible<T>(offset: impl Into<Option<usize>>, text: &str) -> Error<T> {
     let mut msg = String::new();
-    if msg.try_reserve_exact("allocation failed".len()).is_ok() {
-        msg.push_str("allocation failed");
+    if msg.try_reserve_exact(text.len()).is_ok() {
+        msg.push_str(text);
     }
-    Error::Semantic(None, msg)
+    Error::Semantic(offset.into(), msg)
+}
+
+#[cold]
+fn allocation_failed<T>() -> Error<T> {
+    semantic_fallible(None, "allocation failed")
+}
+
+#[cold]
+fn item_limit_exceeded<T>(offset: impl Into<Option<usize>>) -> Error<T> {
+    semantic_fallible(offset, "item limit exceeded")
 }
 
 #[inline]
 fn consume_item<T>(max_items: &mut Option<usize>, offset: Option<usize>) -> Result<(), Error<T>> {
     if let Some(remaining) = max_items.as_mut() {
         if *remaining == 0 {
-            return Err(Error::semantic(offset, "item limit exceeded"));
+            return Err(item_limit_exceeded(offset));
         }
         *remaining -= 1;
     }
@@ -107,10 +118,7 @@ where
     fn check_remaining_items(&mut self, count: usize) -> Result<(), Error<R::Error>> {
         if let Some(remaining) = self.max_items {
             if count > remaining {
-                return Err(Error::semantic(
-                    self.decoder.offset(),
-                    "item limit exceeded",
-                ));
+                return Err(item_limit_exceeded(self.decoder.offset()));
             }
         }
         Ok(())
@@ -568,9 +576,9 @@ where
 
                 Header::Map(len) => {
                     if let Some(len) = len {
-                        let entries = len.checked_mul(2).ok_or_else(|| {
-                            Error::semantic(self.decoder.offset(), "item limit exceeded")
-                        })?;
+                        let entries = len
+                            .checked_mul(2)
+                            .ok_or_else(|| item_limit_exceeded(self.decoder.offset()))?;
                         self.check_remaining_items(entries)?;
                     }
                     self.recurse(|me| {
